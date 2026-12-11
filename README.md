@@ -15,9 +15,28 @@ i pesi NVFP4/FP8 e li ri-quantizza in MLX tensore per tensore.
 
 ```bash
 git clone <questo repo> nvmtp && cd nvmtp
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
+./setup.sh
 ```
+
+`setup.sh` cerca un Python >= 3.10 (quello di sistema di macOS è spesso 3.9: in quel caso
+`brew install python@3.12`), crea la venv in `./.venv`, installa tutto e verifica MLX.
+Non serve lanciarlo a mano: `./nvmtp.sh` lo esegue da solo al primo avvio.
+
+Wrapper `./nvmtp.sh` (non serve attivare la venv):
+
+```bash
+./nvmtp.sh inspect     nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
+./nvmtp.sh extract-mtp nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 -o ./super-mtp-4bit
+./nvmtp.sh convert     nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 -o ./super-mlx-4bit
+./nvmtp.sh test        # test
+./nvmtp.sh setup       # ricrea la venv da zero
+```
+
+Durante `convert`/`extract-mtp` il wrapper usa `caffeinate` per non far andare il Mac in stop
+(`NVMTP_NO_CAFFEINATE=1` per disattivarlo). Variabili utili: `HF_TOKEN`, `HF_HOME` (dove finiscono
+i download), `NVMTP_PYTHON` (interprete), `NVMTP_VENV` (percorso della venv).
+
+In alternativa, a mano: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 
 Dipendenze: `numpy`, `mlx`, `mlx-lm`, `huggingface_hub`. **Non serve torch**: i safetensors
 (BF16, FP8 E4M3, FP4 E2M1 impacchettato) sono decodificati in numpy.

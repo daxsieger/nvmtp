@@ -27,6 +27,8 @@ def resolve_model(src: str, mtp_only: bool, mtp_pattern: str) -> Path:
     p = Path(src).expanduser()
     if p.exists():
         return p
+    if src.startswith(("/", ".", "~")) or src.count("/") != 1:
+        sys.exit(f"Cartella del modello non trovata: {src}")
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
