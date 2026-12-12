@@ -115,6 +115,12 @@ così lo ricostruisce dal modello sorgente (anche da una sottocartella) e lo sal
 ./nvmtp.sh fix-tokenizer nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 -o ./super-mlx-4bit-mtp
 ```
 
+Se la copia locale del modello non contiene il tokenizer (succede con alcune cartelle scaricate
+da altre app, es. `~/.omlx/Models/<org>/<nome>` con il solo `chat_template.jinja`), `nvmtp`
+prova a scaricare **solo i file del tokenizer** dal repo HF `<org>/<nome>`; altrimenti indica la
+fonte con `--tokenizer-from <repo HF o cartella>` (anche in `convert`). Un tokenizer con più token
+del `vocab_size` del modello viene rifiutato.
+
 `inspect` mostra anche i file del tokenizer presenti nel checkpoint sorgente.
 
 ### 3. Estrai solo le teste MTP

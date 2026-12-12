@@ -82,6 +82,39 @@ def cmd_inspect(a):
     print(f"\nFile del tokenizer: {', '.join(tokenizer_files(path)) or 'nessuno'}")
 
 
+def _guess_hf_repo(path: Path) -> str | None:
+    """.../<org>/<nome> (es. ~/.omlx/Models/nvidia/NVIDIA-...) -> "<org>/<nome>"."""
+    parts = Path(path).resolve().parts
+    if len(parts) < 2:
+        return None
+    org, name = parts[-2], parts[-1]
+    if re.fullmatch(r"[A-Za-z0-9][\w.-]*", org) and re.fullmatch(r"[A-Za-z0-9][\w.-]*", name):
+        return f"{org}/{name}"
+    return None
+
+
+def tokenizer_source(model: str, model_path: Path, tokenizer_from: str | None) -> Path | None:
+    """Da dove prendere il tokenizer: --tokenizer-from, il modello stesso o il repo HF."""
+    from .tokenizer import has_tokenizer
+
+    if tokenizer_from:
+        return resolve_model(tokenizer_from, False, DEFAULT_MTP_PATTERN, weights=False)
+    if has_tokenizer(model_path):
+        return model_path
+    print(f"[!] nella cartella del modello {model_path} non ci sono file del tokenizer "
+          "(tokenizer.json / tokenizer_config.json): la copia locale è incompleta.")
+    repo = None if not Path(model).expanduser().exists() else _guess_hf_repo(model_path)
+    if repo is None:
+        return model_path
+    print(f"    provo a scaricare solo il tokenizer da Hugging Face: {repo}")
+    try:
+        return resolve_model(repo, False, DEFAULT_MTP_PATTERN, weights=False)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"    download non riuscito ({e}). Indica la fonte con --tokenizer-from "
+              "<repo HF o cartella>; per i repo con accesso riservato serve HF_TOKEN.")
+        return None
+
+
 def cmd_fix_tokenizer(a):
     from .tokenizer import ensure_tokenizer
 
@@ -89,8 +122,11 @@ def cmd_fix_tokenizer(a):
     if not (out / "config.json").is_file():
         sys.exit(f"{out} non sembra una cartella convertita (manca config.json)")
     path = resolve_model(a.model, mtp_only=False, mtp_pattern=a.mtp_pattern, weights=False)
-    print(f"Sistemo il tokenizer di {out} usando {path}")
-    if not ensure_tokenizer(path, out):
+    src = tokenizer_source(a.model, path, a.tokenizer_from)
+    if src is None:
+        sys.exit(1)
+    print(f"Sistemo il tokenizer di {out} usando {src}")
+    if not ensure_tokenizer(src, out):
         sys.exit(1)
     print("Fatto. In oMLX ricarica il modello.")
 
@@ -350,7 +386,8 @@ def cmd_convert(a):
     copied = copy_aux_files(path, out)
     print(f"  file copiati: {', '.join(copied) or '-'}")
     from .tokenizer import ensure_tokenizer
-    tok_ok = ensure_tokenizer(path, out)
+    tok_src = tokenizer_source(a.model, path, a.tokenizer_from)
+    tok_ok = tok_src is not None and ensure_tokenizer(tok_src, out)
 
     if mtp_mode == "embed":
         print(f"  [mtp] teste MTP incorporate come {mtp_prefix}* "
@@ -378,6 +415,9 @@ def main(argv=None):
         p.add_argument("model", help="cartella locale o repo Hugging Face")
         p.add_argument("--mtp-pattern", default=DEFAULT_MTP_PATTERN,
                        help="regex sui nomi dei tensori MTP (default: %(default)s)")
+        p.add_argument("--tokenizer-from", default=None,
+                       help="repo HF o cartella da cui prendere il tokenizer "
+                            "(se la copia locale del modello non lo contiene)")
         p.add_argument("--lm-prefix", default="auto",
                        help="prefisso del language model da togliere (modelli VL); "
                             "'auto' lo ricava da backbone.embeddings.weight")

@@ -33,10 +33,33 @@ def _try_load(path: Path):
         return None, e
 
 
+def _vocab_size(path: Path):
+    import json
+
+    try:
+        cfg = json.loads((path / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return (cfg.get("text_config") or cfg.get("llm_config") or cfg).get("vocab_size")
+
+
 def _ok(path: Path) -> bool:
     tok, _ = _try_load(path)
-    return (tok is not None and getattr(tok, "is_fast", False)
-            and (path / "tokenizer.json").is_file())
+    if not (tok is not None and getattr(tok, "is_fast", False)
+            and (path / "tokenizer.json").is_file()):
+        return False
+    vs = _vocab_size(path)
+    if vs is not None and len(tok) > vs:
+        raise ValueError(f"il tokenizer ha {len(tok)} token, più dei {vs} del modello: "
+                         "non è il tokenizer di questo modello")
+    return True
+
+
+def has_tokenizer(src: Path) -> bool:
+    """Il sorgente contiene almeno un file da cui costruire un tokenizer?"""
+    return any(Path(f).name in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+                                "vocab.json") or f.endswith(".tiktoken")
+               for f in tokenizer_files(Path(src)))
 
 
 def tokenizer_files(src: Path) -> list[str]:
@@ -63,6 +86,14 @@ def _candidates(src: Path) -> list[Path]:
 def ensure_tokenizer(src: Path, out: Path) -> bool:
     """True se la cartella ``out`` ha un tokenizer caricabile da mlx-lm/oMLX."""
     src, out = Path(src), Path(out)
+    try:
+        return _ensure(src, out)
+    except ValueError as e:
+        print(f"[!] {e}")
+        return False
+
+
+def _ensure(src: Path, out: Path) -> bool:
     if _ok(out):
         print("  [ok] tokenizer caricabile (tokenizer.json)")
         return True

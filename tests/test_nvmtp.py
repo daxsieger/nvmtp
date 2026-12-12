@@ -292,3 +292,52 @@ def test_missing_tokenizer_is_reported(tmp_path, capsys):
     assert "tokenizer non è caricabile" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main(["fix-tokenizer", str(tmp_path / "src"), "-o", str(out)])
+
+
+def test_tokenizer_from_other_source(tmp_path):
+    # come la copia locale di oMLX: c'è solo chat_template.jinja
+    synth.build(tmp_path / "src", tokenizer_dir=None)
+    (tmp_path / "src" / "chat_template.jinja").write_text("{{ messages }}")
+    synth.write_tokenizer(tmp_path / "tok")
+    out = tmp_path / "out"
+    main(["convert", str(tmp_path / "src"), "-o", str(out)])
+    (out / "tokenizer.json").unlink(missing_ok=True)
+    main(["fix-tokenizer", str(tmp_path / "src"), "-o", str(out),
+          "--tokenizer-from", str(tmp_path / "tok")])
+    _tokenizer_loads(out)
+
+
+def test_tokenizer_falls_back_to_hf_repo(tmp_path, monkeypatch, capsys):
+    import huggingface_hub
+
+    src = tmp_path / "Models" / "nvidia" / "Nemotron-Test"
+    synth.build(src, tokenizer_dir=None)
+    synth.write_tokenizer(tmp_path / "hub")
+    asked = []
+
+    def fake_snapshot_download(repo_id, allow_patterns=None, **kw):
+        asked.append((repo_id, allow_patterns))
+        return str(tmp_path / "hub")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    out = tmp_path / "out"
+    main(["convert", str(src), "-o", str(out)])
+    assert asked and asked[0][0] == "nvidia/Nemotron-Test"
+    assert not any("safetensors" in p and "index" not in p for p in asked[0][1])  # no pesi
+    _tokenizer_loads(out)
+
+
+def test_tokenizer_with_wrong_vocab_is_rejected(tmp_path, capsys):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    synth.build(tmp_path / "src", tokenizer_dir=None)
+    big = {f"w{i}": i for i in range(1000)}
+    big["<unk>"] = 1000
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel(big, unk_token="<unk>")), unk_token="<unk>")
+    tok.save_pretrained(str(tmp_path / "big"))
+    out = tmp_path / "out"
+    main(["convert", str(tmp_path / "src"), "-o", str(out), "--tokenizer-from",
+          str(tmp_path / "big")])
+    assert "non è il tokenizer di questo modello" in capsys.readouterr().out
