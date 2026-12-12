@@ -83,9 +83,12 @@ def test_convert_text(tmp_path, bits, tol):
     model, _ = load_model(out)
     assert _rel(_text_logits(model), _text_logits(_ref_text_model(exact))) < tol
     wm = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
-    assert not any("mtp" in k for k in wm)
-    assert not list(out.glob("mtp*"))  # niente sidecar nella cartella del modello
-    assert (tmp_path / "out-mtp" / "config.json").exists()
+    # MTP incorporate nel checkpoint (dove le cerca oMLX), non in un sidecar
+    assert "mtp.layers.0.eh_proj.weight" in wm
+    assert "mtp.layers.1.mixer.switch_mlp.fc1.weight" in wm
+    assert not any(".experts." in k for k in wm)
+    assert all(f.startswith("model") for f in set(wm.values()))
+    assert not list(out.glob("mtp*")) and not (tmp_path / "out-mtp").exists()
 
 
 @pytest.mark.parametrize("bits,tol", [(16, 0.01), (4, 0.4)])
@@ -94,7 +97,8 @@ def test_convert_vlm(tmp_path, bits, tol):
 
     exact = synth.build(tmp_path / "src", vl=True)
     out = tmp_path / "vl"
-    main(["convert", str(tmp_path / "src"), "-o", str(out), "--bits", str(bits)])
+    main(["convert", str(tmp_path / "src"), "-o", str(out), "--bits", str(bits),
+          "--mtp-mode", "drafter"])
 
     cfg = json.loads((out / "config.json").read_text())
     assert cfg["model_type"] == "nemotron_h_omni"
@@ -168,3 +172,89 @@ def test_convert_cleans_previous_output(tmp_path):
     assert not (out / "mtp_config.json").exists()
     assert not (out / "model-00009-of-00009.safetensors").exists()
     assert not (tmp_path / "vl-mtp").exists()
+
+
+def test_convert_vlm_embedded_mtp(tmp_path):
+    from mlx_vlm.utils import load_model
+
+    synth.build(tmp_path / "src", vl=True)
+    out = tmp_path / "vl"
+    main(["convert", str(tmp_path / "src"), "-o", str(out)])
+    wm = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+    assert "language_model.mtp.layers.0.eh_proj.scales" in wm
+    load_model(out)  # mlx-vlm scarta mtp.* al caricamento: il VLM si carica comunque
+
+
+def _with_lightning_mtp_head(model, args):
+    """Testa MTP con la struttura che il patch Nemotron-H di oMLX aggiunge al
+    modello mlx-lm (omlx/patches/mlx_lm_mtp/nemotron_h_model.py): i percorsi dei
+    parametri coincidono con i nomi su disco mtp.layers.{0,1}.*"""
+    import mlx.nn as nn
+    from mlx_lm.models import nemotron_h as nh
+
+    H, eps = args.hidden_size, args.layer_norm_epsilon
+
+    class L0(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.eh_proj = nn.Linear(2 * H, H, bias=False)
+            self.enorm = nn.RMSNorm(H, eps=eps)
+            self.hnorm = nn.RMSNorm(H, eps=eps)
+            self.norm = nn.RMSNorm(H, eps=eps)
+            self.mixer = nh.NemotronHAttention(args)
+
+    class L1(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.RMSNorm(H, eps=eps)
+            self.mixer = nh.NemotronHMoE(args)
+            self.final_layernorm = nn.RMSNorm(H, eps=eps)
+
+    class MTP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [L0(), L1()]
+
+    model.mtp = MTP()
+    return model
+
+
+@pytest.mark.parametrize("bits,mtp_bits", [(16, 16), (4, 4), (4, 8)])
+def test_embedded_mtp_matches_lightning_mtp_layout(tmp_path, bits, mtp_bits):
+    """I pesi mtp.* si caricano in modo strict in una testa con la struttura di oMLX,
+    con la stessa logica di quantizzazione di mlx_lm.load."""
+    import mlx.nn as nn
+    from mlx_lm.utils import _get_classes
+
+    exact = synth.build(tmp_path / "src")
+    out = tmp_path / "out"
+    main(["convert", str(tmp_path / "src"), "-o", str(out), "--bits", str(bits),
+          "--mtp-bits", str(mtp_bits)])
+    cfg = json.loads((out / "config.json").read_text())
+    weights = {}
+    for f in out.glob("model*.safetensors"):
+        weights.update(mx.load(str(f)))
+    mtp_w = {k: v for k, v in weights.items() if k.startswith("mtp.")}
+
+    model_cls, args_cls = _get_classes(cfg)
+    args = args_cls.from_dict(cfg)
+    model = _with_lightning_mtp_head(model_cls(args), args)
+    q = cfg.get("quantization")
+    if q:
+        def pred(p, m):
+            if p in q:
+                return q[p]
+            return hasattr(m, "to_quantized") and f"{p}.scales" in mtp_w
+
+        nn.quantize(model.mtp, group_size=q["group_size"], bits=q["bits"],
+                    class_predicate=lambda p, m: pred("mtp." + p, m))
+    model.mtp.load_weights([(k[len("mtp."):], v) for k, v in mtp_w.items()], strict=True)
+
+    if mtp_bits == 16:
+        w = dict(tree_flatten(model.mtp.parameters()))["layers.0.eh_proj.weight"]
+        np.testing.assert_allclose(np.array(w.astype(mx.float32)),
+                                   exact["mtp.layers.0.eh_proj.weight"], atol=1e-2)
+    else:
+        assert model.mtp.layers[0].eh_proj.bits == mtp_bits
+        assert model.mtp.layers[1].mixer.switch_mlp.fc1.bits == mtp_bits
+    assert not hasattr(model.mtp.layers[1].mixer.gate, "scales")  # router non quantizzato

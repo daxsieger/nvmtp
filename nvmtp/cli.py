@@ -113,6 +113,30 @@ def _verify(out: Path, stem: str, expected: dict, what: str, strict: bool) -> bo
     return False
 
 
+def _mtp_quant_config(cfg: dict, out: Path, mtp_prefix: str, bits: int,
+                      group_size: int) -> dict:
+    """Aggiorna "quantization" se le MTP hanno bit diversi dal resto del modello.
+
+    I loader (mlx-lm, mlx-vlm) leggono parametri per-layer da
+    config["quantization"][<percorso del modulo>].
+    """
+    q_mtp = _quant(bits, group_size)
+    q = cfg.get("quantization")
+    if q is None:  # modello in bf16, MTP quantizzate
+        return _with_quant(cfg, q_mtp)
+    if q.get("bits") == bits and q.get("group_size") == group_size:
+        return cfg
+    wm = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+    q = dict(q)
+    for k in wm:
+        if k.startswith(mtp_prefix) and k.endswith(".scales"):
+            q[k[: -len(".scales")]] = dict(q_mtp)
+    cfg = dict(cfg)
+    cfg["quantization"] = q
+    cfg["quantization_config"] = dict(q)
+    return cfg
+
+
 def _progress(tag, i, n, writer, t0, every):
     if i % every == 0 or i == n:
         print(f"  [{tag}] {i}/{n} tensori, {_fmt_bytes(writer.total)}, {time.time() - t0:.0f}s")
@@ -136,29 +160,56 @@ def _clean_output(out: Path):
 
 
 # ------------------------------------------------------------------- MTP
+def _mtp_draft_config(ck: Checkpoint) -> dict:
+    text_cfg = _plain(copy.deepcopy(ck.config))
+    depth = int(text_cfg.get("num_nextn_predict_layers") or 1)
+    return {
+        "model_type": "nemotron_h_mtp",
+        "text_config": text_cfg,
+        "block_size": depth + 1,
+        "tie_word_embeddings": bool(text_cfg.get("tie_word_embeddings", False)),
+    }
+
+
+def _mtp_local_name(ck: Checkpoint, n: str) -> str:
+    """Nome logico -> nome relativo alla testa MTP (es. layers.0.eh_proj.weight)."""
+    if ck.prefix == "" and n.startswith(ck.lm_prefix):
+        n = n[len(ck.lm_prefix):]
+    return n[len("mtp."):] if n.startswith("mtp.") else n
+
+
+def _write_mtp(ck: Checkpoint, writer, names, out_prefix: str, bits: int,
+               group_size: int, target) -> int:
+    """Scrive le teste MTP con nomi ``out_prefix + layers.N...``; ritorna i layer quantizzati."""
+    from .mlx_export import Exporter
+
+    qpaths = target.quantizable()
+    ex = Exporter(writer, lambda n: n.endswith(".weight")
+                  and n[len(out_prefix):-7] in qpaths,
+                  bits, group_size, n_experts=ck.config.get("n_routed_experts"))
+    t0 = time.time()
+    for i, n in enumerate(ck.iter_by_file(names), 1):
+        ex.add(out_prefix + _mtp_local_name(ck, n), ck.load(n))
+        _progress("mtp", i, len(names), writer, t0, 50)
+    ex.flush_groups()
+    return ex.n_quantized
+
+
 def export_mtp(ck: Checkpoint, out: Path, bits: int, group_size: int,
                mtp_pattern: str, strict: bool = True) -> bool:
     """Scrive le teste MTP come drafter ``nemotron_h_mtp`` di mlx-vlm.
 
     È una cartella-modello autonoma (config.json + model.safetensors) che
-    mlx-vlm / oMLX caricano come modello di draft per lo speculative decoding.
+    mlx-vlm carica come modello di draft per lo speculative decoding.
     """
-    from .mlx_export import Exporter, ShardWriter, copy_tokenizer
+    from .mlx_export import ShardWriter, copy_tokenizer
     from .targets import TargetError, mtp_target
 
     names = ck.mtp_names(mtp_pattern)
     if not names:
         print("[!] nessun tensore MTP nel checkpoint: niente drafter.")
         return False
-
-    text_cfg = _plain(copy.deepcopy(ck.config))
-    depth = int(text_cfg.get("num_nextn_predict_layers") or 1)
-    draft_cfg = {
-        "model_type": "nemotron_h_mtp",
-        "text_config": text_cfg,
-        "block_size": depth + 1,
-        "tie_word_embeddings": bool(text_cfg.get("tie_word_embeddings", False)),
-    }
+    draft_cfg = _mtp_draft_config(ck)
     try:
         target = mtp_target(draft_cfg, group_size)
     except TargetError as e:
@@ -166,24 +217,14 @@ def export_mtp(ck: Checkpoint, out: Path, bits: int, group_size: int,
             sys.exit(str(e))
         print(f"[!] salto il drafter MTP: {e}")
         return False
-    qpaths = target.quantizable()
-
-    def rename(n: str) -> str:
-        n = n[len(ck.lm_prefix):] if ck.prefix == "" and n.startswith(ck.lm_prefix) else n
-        return n[len("mtp."):] if n.startswith("mtp.") else n
 
     out.mkdir(parents=True, exist_ok=True)
     _clean_output(out)
     writer = ShardWriter(out, stem="model", max_bytes=1 << 62)
-    ex = Exporter(writer, lambda n: n.endswith(".weight") and n[:-7] in qpaths,
-                  bits, group_size, n_experts=text_cfg.get("n_routed_experts"))
-    t0 = time.time()
-    for i, n in enumerate(ck.iter_by_file(names), 1):
-        ex.add(rename(n), ck.load(n))
-        _progress("mtp", i, len(names), writer, t0, 50)
-    ex.finish()
+    n_q = _write_mtp(ck, writer, names, "", bits, group_size, target)
+    writer.finish()
     _verify(out, "model", target.expected(), "drafter MTP", strict)
-    cfg = _with_quant(draft_cfg, _quant(bits, group_size) if ex.n_quantized else None)
+    cfg = _with_quant(draft_cfg, _quant(bits, group_size) if n_q else None)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     copy_tokenizer(ck.path, out)
     print(f"  [mtp] drafter nemotron_h_mtp -> {out} ({_fmt_bytes(writer.total)})")
@@ -208,6 +249,8 @@ def cmd_convert(a):
     from .targets import TargetError, text_target, vlm_target
 
     require_mlx()
+    if a.mtp_bits is None:
+        a.mtp_bits = a.bits
     path = resolve_model(a.model, mtp_only=False, mtp_pattern=a.mtp_pattern)
     ck = Checkpoint(path, a.lm_prefix)
     out = Path(a.output)
@@ -235,7 +278,23 @@ def cmd_convert(a):
     qpaths = target.quantizable()
 
     mtp_rx = re.compile(a.mtp_pattern)
-    names = [n for n in ck.logical_names() if not mtp_rx.search(n)]
+    all_names = ck.logical_names()
+    names = [n for n in all_names if not mtp_rx.search(n)]
+    mtp_names = [n for n in all_names if mtp_rx.search(n)]
+    mtp_mode = "none" if a.no_mtp else a.mtp_mode
+    mtp_target_ = None
+    if mtp_mode == "embed" and mtp_names:
+        from .targets import mtp_target
+        try:
+            mtp_target_ = mtp_target(_mtp_draft_config(ck), a.group_size)
+        except TargetError as e:
+            print(f"[!] non posso incorporare le MTP: {e}")
+            mtp_mode = "none"
+    elif mtp_mode == "embed":
+        print("[!] nessun tensore MTP nel checkpoint: niente da incorporare.")
+        mtp_mode = "none"
+    # nome dei tensori MTP nel checkpoint MLX: quello letto dai loader di oMLX
+    mtp_prefix = (ck.lm_prefix if vlm else "") + "mtp."
     # i pesi del LM (enormi) vanno in streaming; il resto (visione, proiettore,
     # audio: piccoli) passa dai sanitize di mlx-vlm come in mlx_vlm.convert
     stream = [n for n in names if not vlm or n.startswith(ck.lm_prefix)]
@@ -255,14 +314,31 @@ def cmd_convert(a):
         for i, (n, arr) in enumerate(sorted(extra.items()), 1):
             ex.add(n, arr)
             _progress("visione", i, len(extra), writer, t0, 100)
+    n_mtp_q = 0
+    if mtp_mode == "embed":
+        ex.flush_groups()
+        n_mtp_q = _write_mtp(ck, writer, mtp_names, mtp_prefix, a.mtp_bits,
+                             a.group_size, mtp_target_)
     files = ex.finish()
 
-    _verify(out, "model", target.expected(), "modello", not a.ignore_mismatch)
+    expected = dict(target.expected())
+    if mtp_mode == "embed":
+        expected.update({mtp_prefix + k: v for k, v in mtp_target_.expected().items()})
+    _verify(out, "model", expected, "modello" + (" + MTP" if mtp_mode == "embed" else ""),
+            not a.ignore_mismatch)
+    if n_mtp_q:
+        cfg = _mtp_quant_config(cfg, out, mtp_prefix, a.mtp_bits, a.group_size)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     copied = copy_aux_files(path, out)
     print(f"  file copiati: {', '.join(copied) or '-'}")
 
-    if not a.no_mtp:
+    if mtp_mode == "embed":
+        print(f"  [mtp] teste MTP incorporate come {mtp_prefix}* "
+              f"({'quantizzate a ' + str(a.mtp_bits) + ' bit' if n_mtp_q else 'bf16'})")
+        if vlm:
+            print("  [!] oMLX oggi esegue Lightning MTP per Nemotron solo col motore testuale\n"
+                  "      (mlx-lm). Per usarlo riconverti con --text-only (senza visione).")
+    elif mtp_mode == "drafter":
         mtp_out = Path(a.mtp_output) if a.mtp_output else out.with_name(out.name + "-mtp")
         export_mtp(ck, mtp_out, a.mtp_bits, a.group_size, a.mtp_pattern, strict=False)
     print(f"Fatto: {out} ({len(files)} shard) in {time.time() - t0:.0f}s")
@@ -300,14 +376,20 @@ def main(argv=None):
     p.set_defaults(fn=cmd_extract_mtp)
 
     p = sub.add_parser("convert",
-                       help="converte tutto il modello in MLX (+ drafter MTP a parte)")
+                       help="converte tutto il modello in MLX (MTP incluse)")
     common(p)
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--bits", type=int, default=4, choices=[4, 8, 16])
     p.add_argument("--group-size", type=int, default=64, choices=[32, 64, 128])
-    p.add_argument("--mtp-bits", type=int, default=4, choices=[4, 8, 16])
-    p.add_argument("--no-mtp", action="store_true", help="non esportare il drafter MTP")
-    p.add_argument("--mtp-output", help="cartella del drafter MTP (default: <output>-mtp)")
+    p.add_argument("--mtp-bits", type=int, default=None, choices=[4, 8, 16],
+                   help="bit delle teste MTP (default: come --bits)")
+    p.add_argument("--mtp-mode", choices=["embed", "drafter", "none"], default="embed",
+                   help="embed: teste MTP dentro il checkpoint (mtp.*), formato letto da "
+                        "oMLX Lightning MTP [default]; drafter: cartella separata "
+                        "nemotron_h_mtp per mlx-vlm; none: niente MTP")
+    p.add_argument("--no-mtp", action="store_true", help="come --mtp-mode none")
+    p.add_argument("--mtp-output", help="cartella del drafter (--mtp-mode drafter); "
+                                        "default <output>-mtp")
     p.add_argument("--text-only", action="store_true",
                    help="per i modelli VL: converti solo il language model (mlx-lm)")
     p.add_argument("--shard-size-gb", type=float, default=5.0)

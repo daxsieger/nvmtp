@@ -62,31 +62,46 @@ e l'elenco dei tensori MTP con formato (`nvfp4`/`fp8`/`bf16`) e forma. Con un re
 ./nvmtp.sh convert nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 -o ./super-vl-mlx-4bit
 ```
 
-Produce **due cartelle**:
+Per un modello VL produce il formato **mlx-vlm** completo (`config.json` con `model_type`
+`nemotron_h_omni` e `vision_config`, encoder visivo, proiettore, processor). Per un modello
+testuale (o con `--text-only`) il formato **mlx-lm** (`model_type: nemotron_h`).
 
-| cartella | contenuto | uso |
+Le teste MTP (`--mtp-mode`):
+
+| modalità | dove finiscono | per chi |
 |---|---|---|
-| `super-vl-mlx-4bit/` | `model-*.safetensors`, `config.json` (`nemotron_h_omni` + `vision_config`), tokenizer, processor | modello principale (VLM) per oMLX / `mlx_vlm` |
-| `super-vl-mlx-4bit-mtp/` | `model.safetensors`, `config.json` (`model_type: nemotron_h_mtp`) | drafter MTP per lo speculative decoding |
+| `embed` (default) | dentro i `model*.safetensors`, come `mtp.layers.*` (VL: `language_model.mtp.layers.*`), esperti già impilati in `switch_mlp` | **oMLX Lightning MTP** |
+| `drafter` | cartella separata `<output>-mtp`, `model_type: nemotron_h_mtp` | speculative decoding di **mlx-vlm** |
+| `none` | da nessuna parte | — |
 
-La cartella del modello **non contiene sidecar MTP**. Se riconverti in una cartella esistente,
-`nvmtp` elimina prima i pesi della conversione precedente (shard `model-*`, vecchi
-`mtp.safetensors`/`mtp_config.json`).
+Altre opzioni: `--bits 4|8|16`, `--mtp-bits 4|8|16` (default: come `--bits`), `--group-size`,
+`--text-only`, `--mtp-output DIR`, `--shard-size-gb`. Se riconverti in una cartella esistente,
+`nvmtp` elimina prima i pesi della conversione precedente. Alla fine istanzia il modello
+mlx-vlm/mlx-lm (lazy) e la testa MTP e verifica che i nomi prodotti coincidano con quelli attesi.
 
-Opzioni: `--bits 4|8|16`, `--group-size`, `--mtp-bits 4|8|16`, `--mtp-output DIR`, `--no-mtp`,
-`--text-only` (per un VL: solo il language model, in formato mlx-lm), `--shard-size-gb`.
-Alla fine `nvmtp` istanzia il modello mlx-vlm/mlx-lm (lazy, senza allocare memoria) e verifica
-che nomi dei parametri prodotti coincidano esattamente con quelli attesi dal loader.
+### oMLX: visione **oppure** Lightning MTP
 
-Uso con mlx-vlm:
+Nel codice attuale di oMLX la Lightning MTP per Nemotron-H è un patch del motore **mlx-lm**
+(testuale), e la "VLM MTP" con drafter esterni accetta solo drafter Gemma 4 / Qwen 3.5.
+Quindi, oggi, con oMLX:
+
+* **visione** → converti normalmente: oMLX lo riconosce come VLM; le MTP sono incorporate ma
+  oMLX non le usa in modalità VLM;
+* **Lightning MTP** → converti con `--text-only`: modello testuale `nemotron_h` con le MTP
+  incorporate, niente immagini:
+
+```bash
+./nvmtp.sh convert nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 --text-only -o ./super-mlx-4bit-mtp
+```
+
+Poi in oMLX: impostazioni del modello → attiva **Lightning MTP**. Le teste MTP sono addestrate
+da NVIDIA in BF16: se l'accettazione delle bozze è bassa prova `--mtp-bits 8`.
+
+Uso diretto con mlx-vlm:
 
 ```bash
 mlx_vlm.generate --model ./super-vl-mlx-4bit --image foto.jpg --prompt "Descrivi l'immagine"
 ```
-
-**oMLX**: importa `super-vl-mlx-4bit`; viene riconosciuto come VLM perché `config.json` ha un
-`vision_config` non vuoto. La cartella `-mtp` è un drafter (`model_type` che finisce in `_mtp`),
-che oMLX tratta come modello ausiliario, non come modello da chat.
 
 ### 3. Estrai solo le teste MTP
 
@@ -128,9 +143,10 @@ Scarica solo gli shard che contengono la MTP e scrive il drafter `nemotron_h_mtp
 * **I nomi dei tensori MTP non sono stati verificati sul checkpoint reale**: il default
   `--mtp-pattern` prende tutto ciò che contiene `mtp`/`nextn` come componente del nome. Lancia
   sempre prima `nvmtp inspect` e, se serve, adatta `--mtp-pattern`.
-* Il drafter MTP segue il formato `nemotron_h_mtp` di **mlx-vlm ≥ 0.8.4** (verificato nei test
-  caricandolo con mlx-vlm). Se e come oMLX lo usi per lo speculative decoding dipende dalla
-  versione di oMLX.
+* Il formato `embed` segue la testa MTP del patch Nemotron-H di oMLX (`mtp.layers.0`: fusione
+  `eh_proj`/`enorm`/`hnorm` + attention, `mtp.layers.1`: MoE + `final_layernorm`); il formato
+  `drafter` segue `nemotron_h_mtp` di **mlx-vlm ≥ 0.8.4**. Entrambi sono verificati nei test
+  con caricamento strict, ma non su oMLX reale: il comportamento può cambiare con le versioni.
 
 ## Test
 

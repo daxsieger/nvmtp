@@ -147,12 +147,15 @@ class Exporter:
         n_parts = len(group[idx[0]])
         self._emit(target, [mx.stack([group[i][k] for i in idx]) for k in range(n_parts)])
 
-    def finish(self):
+    def flush_groups(self):
         for target in list(self.pending):
             if self.n_experts:
                 print(f"[avviso] {target}: {len(self.pending[target])} esperti "
                       f"invece di {self.n_experts}")
             self._flush_group(target)
+
+    def finish(self):
+        self.flush_groups()
         return self.writer.finish()
 
 
