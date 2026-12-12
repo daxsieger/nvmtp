@@ -51,8 +51,9 @@ echo "[setup] installo nvmtp e dipendenze (mlx, mlx-lm, huggingface_hub, numpy).
 
 echo "[setup] verifica..."
 "$VENV/bin/python" - <<'PY'
-import mlx.core as mx, mlx_lm, nvmtp
-print(f"  nvmtp {nvmtp.__version__} | mlx {mx.__version__} | mlx-lm {mlx_lm.__version__} | device {mx.default_device()}")
+import mlx.core as mx, mlx_lm, mlx_vlm, nvmtp
+print(f"  nvmtp {nvmtp.__version__} | mlx {mx.__version__} | mlx-lm {mlx_lm.__version__}"
+      f" | mlx-vlm {mlx_vlm.__version__} | device {mx.default_device()}")
 PY
 
 echo "[setup] ok. Ora usa:  $ROOT/nvmtp.sh --help"
