@@ -258,3 +258,37 @@ def test_embedded_mtp_matches_lightning_mtp_layout(tmp_path, bits, mtp_bits):
         assert model.mtp.layers[0].eh_proj.bits == mtp_bits
         assert model.mtp.layers[1].mixer.switch_mlp.fc1.bits == mtp_bits
     assert not hasattr(model.mtp.layers[1].mixer.gate, "scales")  # router non quantizzato
+
+
+def _tokenizer_loads(path):
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(path))  # come mlx-lm / oMLX
+    assert tok.is_fast and (path / "tokenizer.json").is_file()
+    assert tok("t1 t2 t3")["input_ids"][-3:] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("tokenizer_dir", ["", "llm"])
+def test_convert_produces_loadable_tokenizer(tmp_path, tokenizer_dir):
+    synth.build(tmp_path / "src", vl=True, tokenizer_dir=tokenizer_dir)
+    out = tmp_path / "txt"
+    main(["convert", str(tmp_path / "src"), "-o", str(out), "--text-only"])
+    _tokenizer_loads(out)
+
+
+def test_fix_tokenizer_repairs_existing_conversion(tmp_path, capsys):
+    synth.build(tmp_path / "src")
+    out = tmp_path / "out"
+    main(["convert", str(tmp_path / "src"), "-o", str(out)])
+    (out / "tokenizer.json").unlink()  # come la cartella che dava errore in oMLX
+    main(["fix-tokenizer", str(tmp_path / "src"), "-o", str(out)])
+    _tokenizer_loads(out)
+
+
+def test_missing_tokenizer_is_reported(tmp_path, capsys):
+    synth.build(tmp_path / "src", tokenizer_dir=None)
+    out = tmp_path / "out"
+    main(["convert", str(tmp_path / "src"), "-o", str(out)])
+    assert "tokenizer non è caricabile" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(["fix-tokenizer", str(tmp_path / "src"), "-o", str(out)])

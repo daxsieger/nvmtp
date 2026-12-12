@@ -124,7 +124,23 @@ def is_nvfp4_target(name: str) -> bool:
             and "o_proj" not in name)
 
 
-def build(path: Path, vl: bool = False, seed: int = 0):
+def write_tokenizer(path: Path):
+    """Tokenizer fast minuscolo (tokenizers + transformers), salvato in ``path``."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {f"t{i}": i for i in range(250)}
+    vocab.update({"<unk>": 250, "<s>": 251, "</s>": 252})
+    tk = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tk.pre_tokenizer = pre_tokenizers.Whitespace()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tk, unk_token="<unk>",
+                                   bos_token="<s>", eos_token="</s>")
+    path.mkdir(parents=True, exist_ok=True)
+    fast.save_pretrained(str(path))
+
+
+def build(path: Path, vl: bool = False, seed: int = 0, tokenizer_dir: str | None = ""):
+    """``tokenizer_dir``: "" = nella radice, "llm" = in una sottocartella, None = nessuno."""
     """Crea il checkpoint NVFP4 e restituisce i pesi HF dequantizzati esatti.
 
     Le chiavi del dizionario restituito sono senza prefisso ``language_model.``.
@@ -207,6 +223,7 @@ def build(path: Path, vl: bool = False, seed: int = 0):
         {"producer": {"name": "modelopt"},
          "quantization": {"quant_algo": "NVFP4", "group_size": 16,
                           "kv_cache_quant_algo": None}}))
-    (path / "tokenizer_config.json").write_text("{}")
+    if tokenizer_dir is not None:
+        write_tokenizer(path / tokenizer_dir if tokenizer_dir else path)
     (path / "preprocessor_config.json").write_text('{"image_size": 32}')
     return exact

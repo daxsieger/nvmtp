@@ -1,4 +1,4 @@
-"""CLI: nvmtp inspect | extract-mtp | convert"""
+"""CLI: nvmtp inspect | extract-mtp | convert | fix-tokenizer"""
 
 from __future__ import annotations
 
@@ -13,16 +13,17 @@ from pathlib import Path
 from . import __version__
 from .checkpoint import DEFAULT_MTP_PATTERN, Checkpoint
 
-META_FILES = ["config.json", "hf_quant_config.json", "*.safetensors.index.json",
-              "tokenizer*", "special_tokens_map.json", "generation_config.json",
-              "chat_template*", "*.jinja"]
+# metadati, tokenizer e processor (anche in sottocartelle: in fnmatch "*" include "/")
+META_FILES = ["*.json", "*tokenizer*", "*.jinja", "*.tiktoken", "*.model",
+              "merges.txt", "vocab.txt", "*.py"]
 
 
 # ----------------------------------------------------------------- download
-def resolve_model(src: str, mtp_only: bool, mtp_pattern: str) -> Path:
+def resolve_model(src: str, mtp_only: bool, mtp_pattern: str, weights: bool = True) -> Path:
     """Percorso locale oppure repo Hugging Face (scaricato con huggingface_hub).
 
-    Con ``mtp_only`` scarica solo gli shard che contengono tensori MTP.
+    Con ``mtp_only`` scarica solo gli shard che contengono tensori MTP; con
+    ``weights=False`` solo metadati e tokenizer.
     """
     p = Path(src).expanduser()
     if p.exists():
@@ -36,6 +37,8 @@ def resolve_model(src: str, mtp_only: bool, mtp_pattern: str) -> Path:
 
     print(f"[hf] scarico i metadati di {src} ...")
     local = Path(snapshot_download(src, allow_patterns=META_FILES))
+    if not weights:
+        return local
     patterns = list(META_FILES)
     index = next(local.glob("*.safetensors.index.json"), None)
     if mtp_only and index is not None:
@@ -75,6 +78,21 @@ def cmd_inspect(a):
             print(f"  {n:80s} {ck.storage_format(n):7s} {list(ck.shape(n))}")
     if not names:
         print("\n[!] nessun tensore MTP trovato. Usa --list-all e imposta --mtp-pattern.")
+    from .tokenizer import tokenizer_files
+    print(f"\nFile del tokenizer: {', '.join(tokenizer_files(path)) or 'nessuno'}")
+
+
+def cmd_fix_tokenizer(a):
+    from .tokenizer import ensure_tokenizer
+
+    out = Path(a.output)
+    if not (out / "config.json").is_file():
+        sys.exit(f"{out} non sembra una cartella convertita (manca config.json)")
+    path = resolve_model(a.model, mtp_only=False, mtp_pattern=a.mtp_pattern, weights=False)
+    print(f"Sistemo il tokenizer di {out} usando {path}")
+    if not ensure_tokenizer(path, out):
+        sys.exit(1)
+    print("Fatto. In oMLX ricarica il modello.")
 
 
 # ----------------------------------------------------------------- common
@@ -331,6 +349,8 @@ def cmd_convert(a):
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     copied = copy_aux_files(path, out)
     print(f"  file copiati: {', '.join(copied) or '-'}")
+    from .tokenizer import ensure_tokenizer
+    tok_ok = ensure_tokenizer(path, out)
 
     if mtp_mode == "embed":
         print(f"  [mtp] teste MTP incorporate come {mtp_prefix}* "
@@ -342,6 +362,8 @@ def cmd_convert(a):
         mtp_out = Path(a.mtp_output) if a.mtp_output else out.with_name(out.name + "-mtp")
         export_mtp(ck, mtp_out, a.mtp_bits, a.group_size, a.mtp_pattern, strict=False)
     print(f"Fatto: {out} ({len(files)} shard) in {time.time() - t0:.0f}s")
+    if not tok_ok:
+        print("[!] ATTENZIONE: il tokenizer non è caricabile, oMLX/mlx-lm daranno errore.")
 
 
 # ------------------------------------------------------------------- main
@@ -374,6 +396,12 @@ def main(argv=None):
     p.add_argument("--group-size", type=int, default=64, choices=[32, 64, 128])
     p.add_argument("--ignore-mismatch", action="store_true")
     p.set_defaults(fn=cmd_extract_mtp)
+
+    p = sub.add_parser("fix-tokenizer",
+                       help="ripara il tokenizer di una cartella già convertita")
+    common(p)
+    p.add_argument("-o", "--output", required=True, help="cartella convertita da sistemare")
+    p.set_defaults(fn=cmd_fix_tokenizer)
 
     p = sub.add_parser("convert",
                        help="converte tutto il modello in MLX (MTP incluse)")

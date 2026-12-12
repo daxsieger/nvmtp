@@ -41,7 +41,8 @@ i download), `NVMTP_PYTHON` (interprete), `NVMTP_VENV` (percorso della venv).
 
 In alternativa, a mano: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 
-Dipendenze: `numpy`, `mlx`, `mlx-lm`, `mlx-vlm` (≥ 0.8.4), `huggingface_hub`. **Non serve torch**: i safetensors
+Dipendenze: `numpy`, `mlx`, `mlx-lm`, `mlx-vlm` (≥ 0.8.4), `huggingface_hub`, `transformers`,
+`sentencepiece`, `tiktoken`, `protobuf` (per ricostruire il tokenizer). **Non serve torch**: i safetensors
 (BF16, FP8 E4M3, FP4 E2M1 impacchettato) sono decodificati in numpy.
 
 ## Uso
@@ -102,6 +103,19 @@ Uso diretto con mlx-vlm:
 ```bash
 mlx_vlm.generate --model ./super-vl-mlx-4bit --image foto.jpg --prompt "Descrivi l'immagine"
 ```
+
+### Tokenizer
+
+Alla fine di `convert`, `nvmtp` verifica che il tokenizer della cartella si carichi come lo carica
+oMLX/mlx-lm (`AutoTokenizer.from_pretrained`, tokenizer "fast" con `tokenizer.json`). Se non è
+così lo ricostruisce dal modello sorgente (anche da una sottocartella) e lo salva come
+`tokenizer.json`. Per riparare una cartella già convertita, senza riconvertire i pesi:
+
+```bash
+./nvmtp.sh fix-tokenizer nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 -o ./super-mlx-4bit-mtp
+```
+
+`inspect` mostra anche i file del tokenizer presenti nel checkpoint sorgente.
 
 ### 3. Estrai solo le teste MTP
 
