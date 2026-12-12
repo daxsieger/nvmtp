@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -81,66 +82,89 @@ def write_safetensors(path: Path, tensors: dict[str, tuple[str, np.ndarray]]):
             f.write(b)
 
 
-def hf_weights_from_mlx(model) -> dict[str, np.ndarray]:
-    """Pesi del modello mlx-lm rinominati come nel checkpoint HF."""
+VL_CONFIG = {
+    "model_type": "nemotron_h_omni",
+    "architectures": ["NemotronH_Nano_Omni_Reasoning_V3"],
+    "vision_config": {"model_type": "radio", "hidden_size": 64, "num_attention_heads": 4,
+                      "num_hidden_layers": 1, "intermediate_size": 128,
+                      "image_size": 32, "patch_size": 16, "max_resolution": 64},
+    "vit_hidden_size": 64, "projector_hidden_size": 128, "downsample_ratio": 0.5,
+    "img_context_token_id": 250, "torch_dtype": "bfloat16",
+}
+
+
+def _unstack(k: str, a: np.ndarray, out: dict):
+    """switch_mlp.fc1/fc2 [E, ...] -> experts.N.up_proj/down_proj (layout HF)."""
+    if ".switch_mlp." in k:
+        pre, rest = k.split(".switch_mlp.")
+        proj = {"fc1": "up_proj", "fc2": "down_proj"}[rest.split(".")[0]]
+        for e in range(a.shape[0]):
+            out[f"{pre}.experts.{e}.{proj}.weight"] = a[e]
+    elif "conv1d.weight" in k:
+        out[k] = np.moveaxis(a, 1, 2)  # mlx [C,K,1] -> HF [C,1,K]
+    else:
+        out[k] = a
+
+
+def hf_weights_from_mlx(model, prefix: str = "") -> dict[str, np.ndarray]:
+    """Pesi di un modello MLX rinominati come nel checkpoint HF."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
     out = {}
     for k, v in tree_flatten(model.parameters()):
-        a = np.array(v.astype(mx.float32))
-        if ".switch_mlp." in k:
-            pre, rest = k.split(".switch_mlp.")
-            proj = {"fc1": "up_proj", "fc2": "down_proj"}[rest.split(".")[0]]
-            for e in range(a.shape[0]):
-                out[f"{pre}.experts.{e}.{proj}.weight"] = a[e]
-        elif "conv1d.weight" in k:
-            out[k] = np.moveaxis(a, 1, 2)  # mlx [C,K,1] -> HF [C,1,K]
-        else:
-            out[k] = a
+        k = re.sub(r"^mlp1\.layers\.(\d+)\.", r"mlp1.\1.", k)
+        _unstack(prefix + k, np.array(v.astype(mx.float32)), out)
     return out
 
 
 def is_nvfp4_target(name: str) -> bool:
-    return name.endswith(".weight") and any(
-        t in name for t in ("proj.weight", "lm_head.weight")) and "o_proj" not in name
+    return (name.endswith(".weight") and name.startswith(("backbone.", "lm_head", "mtp."))
+            and any(t in name for t in ("proj.weight", "lm_head.weight"))
+            and "o_proj" not in name)
 
 
-def build(path: Path, prefix: str = "", seed: int = 0):
-    """Crea il checkpoint e restituisce i pesi HF dequantizzati esatti (riferimento)."""
+def build(path: Path, vl: bool = False, seed: int = 0):
+    """Crea il checkpoint NVFP4 e restituisce i pesi HF dequantizzati esatti.
+
+    Le chiavi del dizionario restituito sono senza prefisso ``language_model.``.
+    Con ``vl=True`` crea un nemotron_h_omni (LM + RADIO + proiettore mlp1).
+    """
     import mlx.core as mx
+    from mlx_vlm.utils import get_model_and_args
 
-    from nvmtp.mlx_export import mlx_model_for
+    from nvmtp.targets import text_target
 
     rng = np.random.default_rng(seed)
     mx.random.seed(seed)
-    model = mlx_model_for(dict(CONFIG))
-    ref = hf_weights_from_mlx(model)
-    # il gate MoE parte da zeri: diamogli valori casuali
+    if vl:
+        cfg_full = dict(VL_CONFIG, text_config=dict(CONFIG))
+        arch, _ = get_model_and_args(cfg_full)
+        model = arch.Model(arch.ModelConfig.from_dict(cfg_full))
+        ref = hf_weights_from_mlx(model)
+        ref = {k.removeprefix("language_model."): v for k, v in ref.items()}
+    else:
+        cfg_full = dict(CONFIG)
+        ref = hf_weights_from_mlx(text_target(dict(CONFIG), 64).model)
+    # drafter MTP con la struttura attesa da mlx-vlm (nemotron_h_mtp)
+    darch, _ = get_model_and_args({"model_type": "nemotron_h_mtp"})
+    drafter = darch.Model(darch.ModelConfig.from_dict(
+        {"model_type": "nemotron_h_mtp", "text_config": dict(CONFIG)}))
+    ref.update(hf_weights_from_mlx(drafter, prefix="mtp."))
     for k in ref:
         if k.endswith("mixer.gate.weight") or "e_score_correction_bias" in k:
             ref[k] = rng.normal(0, 0.1, ref[k].shape).astype(np.float32)
+        elif k.endswith("eh_proj.weight") or k.startswith("mtp.") and "proj" in k:
+            ref[k] = rng.normal(0, 0.05, ref[k].shape).astype(np.float32)
+        elif k.startswith(("vision_model", "mlp1")) and ref[k].ndim >= 2:
+            ref[k] = rng.normal(0, 0.05, ref[k].shape).astype(np.float32)
 
-    h = CONFIG["hidden_size"]
-    lat = CONFIG["moe_latent_size"]
-    inter = CONFIG["moe_intermediate_size"]
-    mtp = {
-        "mtp.layers.0.enorm.weight": np.ones(h),
-        "mtp.layers.0.hnorm.weight": np.ones(h),
-        "mtp.layers.0.eh_proj.weight": rng.normal(0, 0.05, (h, 2 * h)),
-        "mtp.layers.0.mixer.gate.weight": rng.normal(0, 0.05, (4, h)),
-        "mtp.layers.0.mixer.fc1_latent_proj.weight": rng.normal(0, 0.05, (lat, h)),
-        "mtp.layers.0.final_layernorm.weight": np.ones(h),
-    }
-    for e in range(CONFIG["n_routed_experts"]):
-        mtp[f"mtp.layers.0.mixer.experts.{e}.up_proj.weight"] = rng.normal(0, 0.05, (inter, lat))
-        mtp[f"mtp.layers.0.mixer.experts.{e}.down_proj.weight"] = rng.normal(0, 0.05, (lat, inter))
-    ref.update({k: v.astype(np.float32) for k, v in mtp.items()})
-
+    lm = "language_model." if vl else ""
+    is_lm = lambda k: k.startswith(("backbone.", "lm_head", "mtp."))  # noqa: E731
     tensors, exact = {}, {}
     for k, w in ref.items():
-        full = prefix + k
-        if k == "mtp.layers.0.eh_proj.weight" or (is_nvfp4_target(k) and not k.startswith("mtp.")):
+        full = (lm + k) if is_lm(k) else k
+        if is_nvfp4_target(k):
             packed, sb, g, deq = quant_nvfp4(w)
             base = full[: -len(".weight")]
             tensors[full] = ("U8", packed)
@@ -148,7 +172,7 @@ def build(path: Path, prefix: str = "", seed: int = 0):
             tensors[f"{base}.weight_scale_2"] = ("F32", np.array(g, dtype=np.float32))
             tensors[f"{base}.input_scale"] = ("F32", np.array(1.0, dtype=np.float32))
             exact[k] = deq
-        elif k.endswith("o_proj.weight"):
+        elif k.endswith("o_proj.weight") and k.startswith("backbone."):
             s = np.float32(np.abs(w).max() / 448.0)
             qb = _e4m3_byte(w / s)
             base = full[: -len(".weight")]
@@ -162,6 +186,8 @@ def build(path: Path, prefix: str = "", seed: int = 0):
             bits = f32_to_bf16_bits(w)
             tensors[full] = ("BF16", bits)
             exact[k] = formats.bf16_to_f32(bits)
+    if vl:  # buffer che il checkpoint PyTorch contiene e mlx-vlm scarta
+        tensors["vision_model.radio_model.summary_idxs"] = ("I64", np.array([0, 1]))
 
     path.mkdir(parents=True, exist_ok=True)
     names = list(tensors)
@@ -174,14 +200,13 @@ def build(path: Path, prefix: str = "", seed: int = 0):
         wm.update({k: fname for k in keys})
     (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}))
 
-    cfg = dict(CONFIG)
-    if prefix:
-        cfg = {"model_type": "nemotron_h_vl", "text_config": cfg,
-               "vision_config": {"hidden_size": 8}}
+    cfg = dict(cfg_full)
     cfg["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     (path / "config.json").write_text(json.dumps(cfg))
     (path / "hf_quant_config.json").write_text(json.dumps(
         {"producer": {"name": "modelopt"},
          "quantization": {"quant_algo": "NVFP4", "group_size": 16,
                           "kv_cache_quant_algo": None}}))
+    (path / "tokenizer_config.json").write_text("{}")
+    (path / "preprocessor_config.json").write_text('{"image_size": 32}')
     return exact

@@ -1,15 +1,18 @@
 # nvmtp
 
 Tool per i modelli **NVIDIA Nemotron Super** (architettura ibrida Mamba/Transformer/MoE
-`nemotron_h`, es. Nemotron 3 / 3.5 Super 120B-A12B) distribuiti in **NVFP4** (NVIDIA ModelOpt):
+`nemotron_h`) distribuiti in **NVFP4** (NVIDIA ModelOpt), sia testuali (Nemotron 3 Super) sia
+**multimodali** (Nemotron 3.5 Super VL, `nemotron_h_omni`):
 
-1. **estrae le teste MTP** (Multi-Token Prediction) in un file a parte;
-2. **converte il modello in MLX 4-bit** (affine, group size 64, come `mlx_lm.convert`)
-   da usare su Apple Silicon con `mlx-lm`.
+1. **converte il modello in MLX 4-bit** (affine, group size 64) per Apple Silicon:
+   * modello VL → formato **mlx-vlm** completo (language model + encoder visivo RADIO + proiettore,
+     `config.json` multimodale con `vision_config`), riconosciuto come VLM da oMLX/mlx-vlm;
+   * modello testuale → formato **mlx-lm**;
+2. **estrae le teste MTP** (Multi-Token Prediction) come **drafter `nemotron_h_mtp`** di mlx-vlm,
+   in una cartella separata, da usare per lo speculative decoding.
 
-Serve perché `mlx-lm` **scarta** i pesi `mtp.*` al caricamento (`nemotron_h.sanitize`) e perché
-`mlx_lm.convert` non può ri-quantizzare in affine un checkpoint già NVFP4: `nvmtp` dequantizza
-i pesi NVFP4/FP8 e li ri-quantizza in MLX tensore per tensore.
+`mlx-lm`/`mlx-vlm` scartano i pesi `mtp.*` dal modello principale, e la ri-quantizzazione da
+NVFP4 ad affine 4-bit richiede di dequantizzare: `nvmtp` lo fa tensore per tensore.
 
 ## Installazione (Mac Apple Silicon)
 
@@ -38,7 +41,7 @@ i download), `NVMTP_PYTHON` (interprete), `NVMTP_VENV` (percorso della venv).
 
 In alternativa, a mano: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 
-Dipendenze: `numpy`, `mlx`, `mlx-lm`, `huggingface_hub`. **Non serve torch**: i safetensors
+Dipendenze: `numpy`, `mlx`, `mlx-lm`, `mlx-vlm` (≥ 0.8.4), `huggingface_hub`. **Non serve torch**: i safetensors
 (BF16, FP8 E4M3, FP4 E2M1 impacchettato) sono decodificati in numpy.
 
 ## Uso
@@ -46,44 +49,53 @@ Dipendenze: `numpy`, `mlx`, `mlx-lm`, `huggingface_hub`. **Non serve torch**: i 
 ### 1. Ispeziona il checkpoint (consigliato prima di tutto)
 
 ```bash
-nvmtp inspect nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
+./nvmtp.sh inspect nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
 ```
 
 Mostra formato di quantizzazione, chiavi MTP del config (`num_nextn_predict_layers`, `mtp_*`…)
 e l'elenco dei tensori MTP con formato (`nvfp4`/`fp8`/`bf16`) e forma. Con un repo HF scarica
 **solo i metadati e gli shard che contengono la MTP**. `--list-all` elenca tutti i tensori.
 
-### 2. Estrai solo le teste MTP
+### 2. Converti tutto il modello in MLX 4-bit
 
 ```bash
-nvmtp extract-mtp nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 -o ./nemotron-super-mtp-4bit
+./nvmtp.sh convert nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 -o ./super-vl-mlx-4bit
 ```
 
-Output:
+Produce **due cartelle**:
 
-| file | contenuto |
-|---|---|
-| `mtp.safetensors` | pesi MTP in formato MLX (`.weight` uint32 + `.scales` + `.biases` per i layer quantizzati) |
-| `mtp_config.json` | config MTP, mappa nome nuovo → tensore sorgente e formato d'origine, config completo del modello |
-| tokenizer | copiato dal modello sorgente |
+| cartella | contenuto | uso |
+|---|---|---|
+| `super-vl-mlx-4bit/` | `model-*.safetensors`, `config.json` (`nemotron_h_omni` + `vision_config`), tokenizer, processor | modello principale (VLM) per oMLX / `mlx_vlm` |
+| `super-vl-mlx-4bit-mtp/` | `model.safetensors`, `config.json` (`model_type: nemotron_h_mtp`) | drafter MTP per lo speculative decoding |
 
-Opzioni: `--bits 4|8|16` (16 = bf16, nessuna quantizzazione), `--group-size 32|64|128`,
-`--no-stack-experts`, `--mtp-pattern REGEX`.
+La cartella del modello **non contiene sidecar MTP**. Se riconverti in una cartella esistente,
+`nvmtp` elimina prima i pesi della conversione precedente (shard `model-*`, vecchi
+`mtp.safetensors`/`mtp_config.json`).
 
-### 3. Converti tutto il modello in MLX 4-bit (MTP incluse a parte)
+Opzioni: `--bits 4|8|16`, `--group-size`, `--mtp-bits 4|8|16`, `--mtp-output DIR`, `--no-mtp`,
+`--text-only` (per un VL: solo il language model, in formato mlx-lm), `--shard-size-gb`.
+Alla fine `nvmtp` istanzia il modello mlx-vlm/mlx-lm (lazy, senza allocare memoria) e verifica
+che nomi dei parametri prodotti coincidano esattamente con quelli attesi dal loader.
+
+Uso con mlx-vlm:
 
 ```bash
-nvmtp convert nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 -o ./nemotron-super-mlx-4bit
-mlx_lm.generate --model ./nemotron-super-mlx-4bit --prompt "Ciao!"
+mlx_vlm.generate --model ./super-vl-mlx-4bit --image foto.jpg --prompt "Descrivi l'immagine"
 ```
 
-* `model-*.safetensors` + `config.json`: modello MLX caricabile con `mlx_lm.load` (senza MTP);
-* `mtp.safetensors` + `mtp_config.json`: teste MTP (non caricate da `mlx_lm`, che legge solo
-  `model*.safetensors`).
+**oMLX**: importa `super-vl-mlx-4bit`; viene riconosciuto come VLM perché `config.json` ha un
+`vision_config` non vuoto. La cartella `-mtp` è un drafter (`model_type` che finisce in `_mtp`),
+che oMLX tratta come modello ausiliario, non come modello da chat.
 
-Opzioni: `--bits`, `--group-size`, `--mtp-bits 4|8|16`, `--no-mtp`, `--shard-size-gb`.
-Al termine il tool istanzia il modello `mlx-lm` (lazy, senza allocare memoria) e verifica che
-i nomi e le forme dei parametri prodotti coincidano esattamente con quelli attesi.
+### 3. Estrai solo le teste MTP
+
+```bash
+./nvmtp.sh extract-mtp nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 -o ./super-vl-mtp
+```
+
+Scarica solo gli shard che contengono la MTP e scrive il drafter `nemotron_h_mtp`
+(come `mlx_vlm.split_mtp`). Opzioni: `--bits 4|8|16`, `--group-size`, `--mtp-pattern`.
 
 ## Cosa fa la conversione
 
@@ -94,11 +106,13 @@ i nomi e le forme dei parametri prodotti coincidano esattamente con quelli attes
 * `input_scale`, `k_scale`, `v_scale`, `*_amax` vengono scartati.
 * Esperti MoE `…experts.N.{up,down}_proj` impilati in `…switch_mlp.{fc1,fc2}` (come `mlx-lm`),
   `conv1d` di Mamba trasposto, `A_log` ed `e_score_correction_bias` lasciati in float32.
-* Vengono quantizzati esattamente i layer che quantizzerebbe `mlx_lm.convert`. Per la MTP:
-  tutti i `.weight` ≥2D tranne norme, router (`gate.weight`), `conv1d`.
-* **Modelli VL** (es. *3.5 Super VL*): il prefisso del language model (es. `language_model.`)
-  è rilevato automaticamente da `backbone.embeddings.weight` e l'encoder visivo viene escluso
-  (`--lm-prefix` per forzarlo). Il config testuale è preso da `text_config`/`llm_config`.
+* Vengono quantizzati esattamente i layer che quantizzerebbero `mlx_vlm.convert` /
+  `mlx_lm.convert`: l'encoder visivo resta in bf16, il proiettore `mlp1` e il language model
+  vengono quantizzati; nel drafter MTP il router (`mixer.gate`) resta in precisione piena.
+* **Modelli VL**: i pesi non testuali passano dagli stessi `sanitize` che usa `mlx-vlm` al
+  caricamento (es. `mlp1.N` → `mlp1.layers.N`, scarto di `summary_idxs`); vengono copiati anche
+  i file del processor (`preprocessor_config.json`, ecc.). Il prefisso del language model
+  (`language_model.`) è rilevato da `backbone.embeddings.weight` (`--lm-prefix` per forzarlo).
 * Lavora tensore per tensore con file mappati in memoria: la RAM usata è circa quella del
   tensore più grande (esperti impilati di un layer), non del modello.
 
@@ -114,9 +128,9 @@ i nomi e le forme dei parametri prodotti coincidano esattamente con quelli attes
 * **I nomi dei tensori MTP non sono stati verificati sul checkpoint reale**: il default
   `--mtp-pattern` prende tutto ciò che contiene `mtp`/`nextn` come componente del nome. Lancia
   sempre prima `nvmtp inspect` e, se serve, adatta `--mtp-pattern`.
-* `mlx-lm` oggi **non implementa** l'inferenza MTP/speculative decoding per `nemotron_h`:
-  `mtp.safetensors` serve per un'implementazione custom (o per una futura). I nomi sono quelli
-  del checkpoint, con gli esperti impilati in `switch_mlp` come nel backbone.
+* Il drafter MTP segue il formato `nemotron_h_mtp` di **mlx-vlm ≥ 0.8.4** (verificato nei test
+  caricandolo con mlx-vlm). Se e come oMLX lo usi per lo speculative decoding dipende dalla
+  versione di oMLX.
 
 ## Test
 
@@ -125,7 +139,9 @@ pip install -e '.[test]'
 pytest -q
 ```
 
-I test generano un Nemotron-H minuscolo in vero formato NVFP4 ModelOpt (anche con FP8, shard
-multipli, prefisso VL e teste MTP), lo convertono, lo ricaricano con `mlx_lm` e confrontano i
-logit con il riferimento dequantizzato (errore relativo ~0,2% a 16 bit, ~2% a 8 bit).
+I test generano Nemotron-H minuscoli in vero formato NVFP4 ModelOpt (anche con FP8 e shard
+multipli): uno testuale e uno `nemotron_h_omni` con encoder RADIO, proiettore e teste MTP.
+Li convertono, li ricaricano con `mlx_lm`/`mlx_vlm` (caricamento strict), caricano il drafter
+MTP con `mlx_vlm` e confrontano i logit con il riferimento dequantizzato (errore relativo
+~0,2% a 16 bit, ~2% a 8 bit).
 Su Linux si usa `pip install 'mlx[cpu]'`.

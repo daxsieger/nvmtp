@@ -42,7 +42,14 @@ class Checkpoint:
         self.full_config = self._read_json("config.json") or {}
         self.config = self._text_config(self.full_config)
         self.quant = self._quant_config()
-        self.prefix = self._detect_prefix() if lm_prefix == "auto" else (lm_prefix or "")
+        self.lm_prefix = self._detect_prefix() if lm_prefix == "auto" else (lm_prefix or "")
+        # prefisso tolto dai nomi logici (per i VLM si può azzerare per tenere tutto)
+        self.prefix = self.lm_prefix
+
+    @property
+    def is_vl(self) -> bool:
+        """Modello multimodale: ha un vision_config non vuoto (come lo rileva oMLX)."""
+        return bool(self.full_config.get("vision_config"))
 
     # ------------------------------------------------------------------ config
     def _read_json(self, name):
@@ -158,8 +165,10 @@ class Checkpoint:
         return {
             "path": str(self.path),
             "files": len(self.files),
-            "lm_prefix": self.prefix,
-            "model_type": self.config.get("model_type"),
+            "lm_prefix": self.lm_prefix,
+            "model_type": self.full_config.get("model_type"),
+            "text_model_type": self.config.get("model_type"),
+            "vision_language": self.is_vl,
             "num_hidden_layers": self.config.get("num_hidden_layers"),
             "quant_algo": self.quant.get("quant_algo") or self.quant.get("quant_method"),
             "tensors": len(names),

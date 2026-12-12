@@ -69,6 +69,7 @@ def cmd_inspect(a):
     for n in sorted(names):
         print(f"  {n:80s} {ck.storage_format(n):7s} {list(ck.shape(n))}")
     if a.list_all:
+        ck.prefix = ""
         print("\nTutti i tensori:")
         for n in sorted(ck.logical_names()):
             print(f"  {n:80s} {ck.storage_format(n):7s} {list(ck.shape(n))}")
@@ -76,138 +77,195 @@ def cmd_inspect(a):
         print("\n[!] nessun tensore MTP trovato. Usa --list-all e imposta --mtp-pattern.")
 
 
+# ----------------------------------------------------------------- common
+def _plain(cfg: dict) -> dict:
+    return {k: v for k, v in cfg.items()
+            if k not in ("quantization", "quantization_config")}
+
+
+def _quant(bits: int, group_size: int):
+    return {"group_size": group_size, "bits": bits, "mode": "affine"} if bits < 16 else None
+
+
+def _with_quant(cfg: dict, q) -> dict:
+    cfg = _plain(copy.deepcopy(cfg))
+    if q:
+        cfg["quantization"] = dict(q)
+        cfg["quantization_config"] = dict(q)
+    return cfg
+
+
+def _verify(out: Path, stem: str, expected: dict, what: str, strict: bool) -> bool:
+    produced = json.loads((out / f"{stem}.safetensors.index.json").read_text())["weight_map"]
+    base = {re.sub(r"\.(scales|biases)$", ".weight", k) for k in produced}
+    missing = sorted(set(expected) - base)
+    extra = sorted(base - set(expected))
+    if not missing and not extra:
+        print(f"  [ok] {what}: {len(expected)} parametri coerenti con il loader")
+        return True
+    print(f"[!] {what}: {len(missing)} parametri mancanti, {len(extra)} in più")
+    for k in missing[:20]:
+        print("    mancante:", k)
+    for k in extra[:20]:
+        print("    in più:  ", k)
+    if strict:
+        sys.exit("Conversione non coerente con il loader MLX (usa --ignore-mismatch per forzare).")
+    return False
+
+
+def _progress(tag, i, n, writer, t0, every):
+    if i % every == 0 or i == n:
+        print(f"  [{tag}] {i}/{n} tensori, {_fmt_bytes(writer.total)}, {time.time() - t0:.0f}s")
+
+
+def _clean_output(out: Path):
+    """Rimuove pesi lasciati da conversioni precedenti nella stessa cartella.
+
+    Shard vecchi con numerazione diversa verrebbero caricati insieme ai nuovi
+    (i loader usano il glob model*.safetensors) e un vecchio mtp.safetensors
+    fa vedere a oMLX un "MTP sidecar".
+    """
+    stale = [f for pat in ("model*.safetensors", "model.safetensors.index.json",
+                           "mtp*.safetensors", "mtp.safetensors.index.json",
+                           "mtp_config.json", ".model-part*.safetensors")
+             for f in out.glob(pat)]
+    if stale:
+        print(f"  rimuovo {len(stale)} file di una conversione precedente in {out}")
+        for f in stale:
+            f.unlink()
+
+
 # ------------------------------------------------------------------- MTP
-def mtp_quant_pred(name, shape):
-    from .mlx_export import NO_QUANT_RX
-    return name.endswith(".weight") and not NO_QUANT_RX.search(name)
-
-
 def export_mtp(ck: Checkpoint, out: Path, bits: int, group_size: int,
-               mtp_pattern: str, stack_experts: bool, model_path: str) -> dict:
-    from .mlx_export import Exporter, ShardWriter
+               mtp_pattern: str, strict: bool = True) -> bool:
+    """Scrive le teste MTP come drafter ``nemotron_h_mtp`` di mlx-vlm.
+
+    È una cartella-modello autonoma (config.json + model.safetensors) che
+    mlx-vlm / oMLX caricano come modello di draft per lo speculative decoding.
+    """
+    from .mlx_export import Exporter, ShardWriter, copy_tokenizer
+    from .targets import TargetError, mtp_target
 
     names = ck.mtp_names(mtp_pattern)
     if not names:
-        sys.exit("Nessun tensore MTP trovato: usa 'nvmtp inspect --list-all' e --mtp-pattern.")
-    writer = ShardWriter(out, stem="mtp")
-    ex = Exporter(ck, writer, mtp_quant_pred, bits, group_size,
-                  stack_experts=stack_experts,
-                  n_experts=ck.config.get("n_routed_experts"))
-    t = time.time()
-    for i, n in enumerate(ck.iter_by_file(names), 1):
-        ex.add(n)
-        if i % 50 == 0 or i == len(names):
-            print(f"  [mtp] {i}/{len(names)} tensori")
-    files = ex.finish()
-    quant = ({"group_size": group_size, "bits": bits, "mode": "affine"}
-             if bits < 16 else None)
-    meta = {
-        "nvmtp_version": __version__,
-        "source_model": model_path,
-        "source_quant_algo": ck.quant.get("quant_algo"),
-        "lm_prefix_stripped": ck.prefix,
-        "mtp_pattern": mtp_pattern,
-        "mtp_config": ck.mtp_config(),
-        "quantization": quant,
-        "stacked_experts": stack_experts,
-        "files": files,
-        "tensors": dict(sorted(ex.records.items())),
-        "base_config": ck.config,
+        print("[!] nessun tensore MTP nel checkpoint: niente drafter.")
+        return False
+
+    text_cfg = _plain(copy.deepcopy(ck.config))
+    depth = int(text_cfg.get("num_nextn_predict_layers") or 1)
+    draft_cfg = {
+        "model_type": "nemotron_h_mtp",
+        "text_config": text_cfg,
+        "block_size": depth + 1,
+        "tie_word_embeddings": bool(text_cfg.get("tie_word_embeddings", False)),
     }
-    (out / "mtp_config.json").write_text(json.dumps(meta, indent=2))
-    print(f"  [mtp] {len(names)} tensori -> {files} ({_fmt_bytes(writer.total)}) "
-          f"in {time.time() - t:.0f}s")
-    return meta
+    try:
+        target = mtp_target(draft_cfg, group_size)
+    except TargetError as e:
+        if strict:
+            sys.exit(str(e))
+        print(f"[!] salto il drafter MTP: {e}")
+        return False
+    qpaths = target.quantizable()
+
+    def rename(n: str) -> str:
+        n = n[len(ck.lm_prefix):] if ck.prefix == "" and n.startswith(ck.lm_prefix) else n
+        return n[len("mtp."):] if n.startswith("mtp.") else n
+
+    out.mkdir(parents=True, exist_ok=True)
+    _clean_output(out)
+    writer = ShardWriter(out, stem="model", max_bytes=1 << 62)
+    ex = Exporter(writer, lambda n: n.endswith(".weight") and n[:-7] in qpaths,
+                  bits, group_size, n_experts=text_cfg.get("n_routed_experts"))
+    t0 = time.time()
+    for i, n in enumerate(ck.iter_by_file(names), 1):
+        ex.add(rename(n), ck.load(n))
+        _progress("mtp", i, len(names), writer, t0, 50)
+    ex.finish()
+    _verify(out, "model", target.expected(), "drafter MTP", strict)
+    cfg = _with_quant(draft_cfg, _quant(bits, group_size) if ex.n_quantized else None)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    copy_tokenizer(ck.path, out)
+    print(f"  [mtp] drafter nemotron_h_mtp -> {out} ({_fmt_bytes(writer.total)})")
+    return True
 
 
 def cmd_extract_mtp(a):
-    from .mlx_export import copy_tokenizer, require_mlx
+    from .mlx_export import require_mlx
 
     require_mlx()
     path = resolve_model(a.model, mtp_only=True, mtp_pattern=a.mtp_pattern)
     ck = Checkpoint(path, a.lm_prefix)
     out = Path(a.output)
     print(f"Estraggo le teste MTP da {path} -> {out}")
-    export_mtp(ck, out, a.bits, a.group_size, a.mtp_pattern,
-               not a.no_stack_experts, a.model)
-    copy_tokenizer(path, out)
+    export_mtp(ck, out, a.bits, a.group_size, a.mtp_pattern, strict=not a.ignore_mismatch)
     print("Fatto.")
 
 
 # ---------------------------------------------------------------- convert
-def mlx_config(ck: Checkpoint, bits: int, group_size: int) -> dict:
-    cfg = copy.deepcopy(ck.config)
-    cfg.pop("quantization_config", None)
-    cfg.setdefault("model_type", "nemotron_h")
-    if bits < 16:
-        q = {"group_size": group_size, "bits": bits, "mode": "affine"}
-        cfg["quantization"] = q
-        cfg["quantization_config"] = dict(q)
-    return cfg
-
-
 def cmd_convert(a):
-    from .mlx_export import (Exporter, ShardWriter, copy_tokenizer,
-                             expected_params, mlx_model_for, quantizable_paths,
-                             require_mlx)
+    from .mlx_export import Exporter, ShardWriter, copy_aux_files, require_mlx
+    from .targets import TargetError, text_target, vlm_target
 
     require_mlx()
     path = resolve_model(a.model, mtp_only=False, mtp_pattern=a.mtp_pattern)
     ck = Checkpoint(path, a.lm_prefix)
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=True)
+    _clean_output(out)
     print(json.dumps(ck.summary(), indent=2))
+    q = _quant(a.bits, a.group_size)
 
-    cfg = mlx_config(ck, a.bits, a.group_size)
-    plain = {k: v for k, v in cfg.items() if k not in ("quantization", "quantization_config")}
+    vlm = ck.is_vl and not a.text_only
+    if vlm:
+        # VLM completo per mlx-vlm/oMLX: config multimodale originale + tutti i pesi
+        cfg = _with_quant(ck.full_config, q)
+        ck.prefix = ""
+        print(f"Modello multimodale ({cfg.get('model_type')}): converto LM + encoder "
+              f"visivo/proiettore nel formato mlx-vlm")
+    else:
+        cfg = _with_quant(ck.config, q)
+        cfg.setdefault("model_type", "nemotron_h")
+        if ck.is_vl:
+            print("--text-only: converto solo il language model (mlx-lm), senza visione")
     try:
-        model = mlx_model_for(plain)
-    except Exception as e:
-        sys.exit(f"mlx-lm non riesce a costruire il modello ({e}). "
-                 "Aggiorna mlx-lm: pip install -U mlx-lm")
-    qpaths = quantizable_paths(model, a.group_size)
-    expected = expected_params(model)
-
-    def pred(name, shape):
-        return name.endswith(".weight") and name[: -len(".weight")] in qpaths
+        target = (vlm_target if vlm else text_target)(_plain(cfg), a.group_size)
+    except TargetError as e:
+        sys.exit(str(e))
+    qpaths = target.quantizable()
 
     mtp_rx = re.compile(a.mtp_pattern)
     names = [n for n in ck.logical_names() if not mtp_rx.search(n)]
+    # i pesi del LM (enormi) vanno in streaming; il resto (visione, proiettore,
+    # audio: piccoli) passa dai sanitize di mlx-vlm come in mlx_vlm.convert
+    stream = [n for n in names if not vlm or n.startswith(ck.lm_prefix)]
+    rest = [n for n in names if vlm and not n.startswith(ck.lm_prefix)]
+
     writer = ShardWriter(out, stem="model", max_bytes=int(a.shard_size_gb * (1 << 30)))
-    ex = Exporter(ck, writer, pred, a.bits, a.group_size,
-                  n_experts=cfg.get("n_routed_experts"))
-    t = time.time()
-    for i, n in enumerate(ck.iter_by_file(names), 1):
-        ex.add(n)
-        if i % 200 == 0 or i == len(names):
-            el = time.time() - t
-            print(f"  [modello] {i}/{len(names)} tensori, {_fmt_bytes(writer.total)}, {el:.0f}s")
+    ex = Exporter(writer, lambda n: n.endswith(".weight") and n[:-7] in qpaths,
+                  a.bits, a.group_size, n_experts=ck.config.get("n_routed_experts"))
+    t0 = time.time()
+    for i, n in enumerate(ck.iter_by_file(stream), 1):
+        ex.add(n, ck.load(n))
+        _progress("LM", i, len(stream), writer, t0, 200)
+    if rest:
+        import mlx.core as mx
+
+        extra = target.sanitize({n: mx.array(ck.load(n)) for n in rest})
+        for i, (n, arr) in enumerate(sorted(extra.items()), 1):
+            ex.add(n, arr)
+            _progress("visione", i, len(extra), writer, t0, 100)
     files = ex.finish()
 
-    # verifica: i nomi prodotti devono essere esattamente quelli attesi da mlx-lm
-    produced = set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"])
-    base = {re.sub(r"\.(scales|biases)$", ".weight", k) for k in produced}
-    missing = sorted(set(expected) - base)
-    extra = sorted(base - set(expected))
-    if missing or extra:
-        print(f"[!] mismatch con mlx-lm: {len(missing)} mancanti, {len(extra)} in più")
-        for k in missing[:20]:
-            print("    mancante:", k)
-        for k in extra[:20]:
-            print("    in più:  ", k)
-        if not a.ignore_mismatch:
-            sys.exit("Conversione non coerente con mlx-lm (usa --ignore-mismatch per forzare).")
-    else:
-        print(f"  [ok] {len(expected)} parametri coerenti con mlx-lm")
-
+    _verify(out, "model", target.expected(), "modello", not a.ignore_mismatch)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
-    copy_tokenizer(path, out)
+    copied = copy_aux_files(path, out)
+    print(f"  file copiati: {', '.join(copied) or '-'}")
 
-    if not a.no_mtp and ck.mtp_names(a.mtp_pattern):
-        export_mtp(ck, out, a.mtp_bits, a.group_size, a.mtp_pattern, True, a.model)
-    elif not a.no_mtp:
-        print("[!] nessun tensore MTP trovato nel checkpoint: salto l'estrazione MTP.")
-    print(f"Fatto: {out} ({len(files)} shard) in {time.time() - t:.0f}s")
+    if not a.no_mtp:
+        mtp_out = Path(a.mtp_output) if a.mtp_output else out.with_name(out.name + "-mtp")
+        export_mtp(ck, mtp_out, a.mtp_bits, a.group_size, a.mtp_pattern, strict=False)
+    print(f"Fatto: {out} ({len(files)} shard) in {time.time() - t0:.0f}s")
 
 
 # ------------------------------------------------------------------- main
@@ -231,23 +289,27 @@ def main(argv=None):
     p.add_argument("--list-all", action="store_true", help="elenca tutti i tensori")
     p.set_defaults(fn=cmd_inspect)
 
-    p = sub.add_parser("extract-mtp", help="estrae solo le teste MTP in MLX")
+    p = sub.add_parser("extract-mtp",
+                       help="estrae solo le teste MTP come drafter MLX (nemotron_h_mtp)")
     common(p)
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--bits", type=int, default=4, choices=[4, 8, 16],
                    help="16 = nessuna quantizzazione (bf16)")
     p.add_argument("--group-size", type=int, default=64, choices=[32, 64, 128])
-    p.add_argument("--no-stack-experts", action="store_true",
-                   help="non impilare experts.N.* in switch_mlp.fc1/fc2")
+    p.add_argument("--ignore-mismatch", action="store_true")
     p.set_defaults(fn=cmd_extract_mtp)
 
-    p = sub.add_parser("convert", help="converte tutto il modello in MLX (+ MTP a parte)")
+    p = sub.add_parser("convert",
+                       help="converte tutto il modello in MLX (+ drafter MTP a parte)")
     common(p)
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--bits", type=int, default=4, choices=[4, 8, 16])
     p.add_argument("--group-size", type=int, default=64, choices=[32, 64, 128])
     p.add_argument("--mtp-bits", type=int, default=4, choices=[4, 8, 16])
-    p.add_argument("--no-mtp", action="store_true", help="non esportare le teste MTP")
+    p.add_argument("--no-mtp", action="store_true", help="non esportare il drafter MTP")
+    p.add_argument("--mtp-output", help="cartella del drafter MTP (default: <output>-mtp)")
+    p.add_argument("--text-only", action="store_true",
+                   help="per i modelli VL: converti solo il language model (mlx-lm)")
     p.add_argument("--shard-size-gb", type=float, default=5.0)
     p.add_argument("--ignore-mismatch", action="store_true")
     p.set_defaults(fn=cmd_convert)
